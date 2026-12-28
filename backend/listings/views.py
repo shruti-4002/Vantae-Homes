@@ -7,9 +7,14 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
 from django.http import JsonResponse
-from django.db import connection, models as django_models
+from django.db import connection, models as django_models, IntegrityError
 from django.db.models import Min, Q, Avg, Count
 from django.shortcuts import get_object_or_404
+
+import os
+from typing import Optional
+
+from pydantic import BaseModel
 
 from .models import (
     Property,
@@ -26,7 +31,28 @@ from .serializers import (
     PropertyDocumentSerializer,
     DocumentChunkSerializer,
     VisitBookingSerializer,
+    LeadSerializer,
 )
+
+from .ai_service import sync_missing_embeddings
+
+
+# ---------------------------------------------------------------------------
+# Pydantic schemas for AI structured output
+# ---------------------------------------------------------------------------
+
+
+class SearchFilters(BaseModel):
+    city: Optional[str] = None
+    locality: Optional[str] = None
+    listing_type: Optional[str] = None
+    bhk: Optional[str] = None
+    max_price_inr: Optional[float] = None
+    semantic_query: Optional[str] = None
+
+
+class CompareInput(BaseModel):
+    property_ids: list
 
 
 # ---------------------------------------------------------------------------
@@ -238,6 +264,35 @@ def dashboard_visits(request):
     return Response({"error": "invalid data"}, status=status.HTTP_400_BAD_REQUEST)
 
 
+@api_view(["PATCH"])
+@permission_classes([IsAuthenticated])
+def dashboard_lead_detail(request, pk):
+    """PATCH /api/dashboard/leads/<int:pk>/ – update lead status."""
+    lead = get_object_or_404(Lead, id=pk)
+    new_status = request.data.get("status")
+    if new_status not in dict(Lead.STATUS_CHOICES).keys():
+        return Response({"error": "invalid status"}, status=status.HTTP_400_BAD_REQUEST)
+    lead.status = new_status
+    lead.save()
+    return Response(LeadSerializer(lead).data)
+
+
+@api_view(["PATCH"])
+@permission_classes([IsAuthenticated])
+def dashboard_visit_detail(request, pk):
+    """PATCH /api/dashboard/visits/<int:pk>/ – update visit status."""
+    visit = get_object_or_404(VisitBooking, id=pk)
+    new_status = request.data.get("status")
+    if new_status not in dict(VisitBooking.STATUS_CHOICES).keys():
+        return Response({"error": "invalid status"}, status=status.HTTP_400_BAD_REQUEST)
+    try:
+        visit.status = new_status
+        visit.save()
+    except IntegrityError:
+        return Response({"error": "conflict"}, status=status.HTTP_409_CONFLICT)
+    return Response(VisitBookingSerializer(visit).data)
+
+
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
 def property_document_upload(request, slug):
@@ -280,8 +335,20 @@ def property_document_upload(request, slug):
                 defaults={"content": content},
             )
 
+        embeddings_synced = False
+        if os.getenv("GEMINI_API_KEY"):
+            try:
+                sync_missing_embeddings()
+                embeddings_synced = True
+            except Exception:
+                embeddings_synced = False
+
         return Response(
-            {"message": "Document uploaded and chunks created.", "document_id": doc.id},
+            {
+                "message": "Document uploaded and chunks created.",
+                "document_id": doc.id,
+                "embeddings_synced": embeddings_synced,
+            },
             status=status.HTTP_201_CREATED,
         )
     return Response(doc_serializer.errors, status=status.HTTP_400_BAD_REQUEST)
@@ -308,7 +375,398 @@ def health(request):
     return JsonResponse({"status": "ok", "pgvector": ext is not None})
 
 
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def ai_search(request):
+    """POST /api/ai/search/ – hybrid semantic + hard SQL search."""
+    from .ai_service import _structured_call, _get_client, embed_text
+    from pgvector.django import CosineDistance
+
+    query = request.data.get("query")
+    if not query:
+        return Response({"error": "query required"}, status=status.HTTP_400_BAD_REQUEST)
+
+    client = _get_client()
+    parsed = None
+    if client is not None:
+        schema = SearchFilters.model_json_schema()
+        parsed = _structured_call(client, "Extract objective filters.", query, schema)
+
+    if not parsed:
+        parsed = {}
+
+    # Pre-filter via Django ORM
+    qs = Property.objects.all()
+    if parsed.get("city"):
+        qs = qs.filter(city__icontains=parsed["city"])
+    if parsed.get("locality"):
+        qs = qs.filter(locality__icontains=parsed["locality"])
+    if parsed.get("listing_type"):
+        qs = qs.filter(listing_type=parsed["listing_type"])
+    if parsed.get("bhk"):
+        qs = qs.filter(units__bhk=parsed["bhk"])
+    if parsed.get("max_price_inr"):
+        qs = qs.filter(min_price_inr__lte=parsed["max_price_inr"])
+
+    # Rank via CosineDistance if embeddings exist
+    search_mode = "sql_only"
+    if parsed.get("semantic_query"):
+        vec = embed_text(parsed["semantic_query"], "RETRIEVAL_QUERY")
+        if vec is not None:
+            try:
+                qs = qs.annotate(distance=CosineDistance("embedding", vec)).order_by("distance")
+                search_mode = "hybrid"
+            except Exception:
+                pass
+
+    results = [PropertySerializer(p).data for p in qs[:20]]
+    filter_chips = []
+    for key in ["city", "locality", "listing_type", "bhk", "max_price_inr"]:
+        if parsed.get(key):
+            filter_chips.append({"key": key, "label": str(parsed[key])})
+
+    return Response({
+        "parsed_filters": parsed,
+        "filter_chips": filter_chips,
+        "results": results,
+        "count": len(results),
+        "search_mode": search_mode,
+    })
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def ai_compare(request):
+    """POST /api/ai/compare/ – side-by-side AI compare matrix & verdict."""
+    from .ai_service import _structured_call, _get_client
+
+    property_ids = request.data.get("property_ids", [])
+    if len(property_ids) < 2 or len(property_ids) > 3:
+        return Response({"error": "property_ids must contain 2-3 items"}, status=status.HTTP_400_BAD_REQUEST)
+
+    props = list(Property.objects.filter(id__in=property_ids))
+    if len(props) != len(property_ids):
+        return Response({"error": "invalid property ids"}, status=status.HTTP_400_BAD_REQUEST)
+
+    rows = []
+    for prop in props:
+        min_price = prop.units.aggregate(Min("price_inr"))["price_inr__min"]
+        rows.append({
+            "title": prop.title,
+            "city": prop.city,
+            "locality": prop.locality,
+            "min_price_inr": min_price,
+            "bhk_range": sorted(set(u.bhk for u in prop.units.all())),
+            "carpet_area_range": (
+                min(u.carpet_area_sqft for u in prop.units.all()),
+                max(u.carpet_area_sqft for u in prop.units.all()),
+            ),
+            "amenities": prop.amenities,
+            "ready_to_move": prop.is_ready_to_move,
+        })
+
+    client = _get_client()
+    verdict = None
+    if client is not None:
+        schema = {
+            "type": "object",
+            "properties": {
+                "headline": {"type": "string"},
+                "best_for_budget": {"type": "string"},
+                "best_for_space_or_living": {"type": "string"},
+                "summary": {"type": "string"},
+            },
+            "required": ["headline", "best_for_budget", "best_for_space_or_living", "summary"],
+        }
+        verdict = _structured_call(
+            client,
+            "You are a real estate analyst. Provide a grounded verdict based on the factual comparison rows.",
+            str(rows),
+            schema,
+        )
+
+    if not verdict:
+        verdict = {
+            "headline": "Comparison complete",
+            "best_for_budget": "N/A",
+            "best_for_space_or_living": "N/A",
+            "summary": "AI verdict unavailable (missing API key or error).",
+        }
+
+    return Response({
+        "properties": rows,
+        "verdict": verdict,
+    })
+
+
 # ---------------------------------------------------------------------------
+# URL patterns are defined in listings/urls.py – keep the router and add
+# the standalone paths above.
+
+def doc_qa(request, slug):
+    """POST /api/properties/<slug>/doc-qa/ – chunked pgvector brochure RAG."""
+    from django.shortcuts import get_object_or_404
+    from pgvector.django import CosineDistance
+    from listings.models import Property, DocumentChunk
+    from listings.ai_service import embed_text, _structured_call
+    from rest_framework.response import Response
+
+    prop = get_object_or_404(Property, slug=slug)
+    question = request.data.get("question")
+    doc_id = request.data.get("document_id")
+
+    qvec = embed_text(question, "RETRIEVAL_QUERY")
+    chunks_qs = DocumentChunk.objects.filter(property=prop)
+    if doc_id is not None:
+        chunks_qs = chunks_qs.filter(document_id=doc_id)
+
+    if qvec is not None:
+        top = chunks_qs.annotate(
+            distance=CosineDistance("embedding", qvec)
+        ).order_by("distance")[:4]
+    else:
+        top = chunks_qs[:4]
+
+    chunk_parts = []
+    for c in top:
+        chunk_parts.append(f"Chunk {c.chunk_index}: {c.content}")
+
+    user_text = "Question: " + question + "\n\nChunks:\n" + "\n".join(chunk_parts)
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "answer": {"type": "string"},
+            "found_in_document": {"type": "boolean"},
+            "citations": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "chunk_index": {"type": "integer"},
+                        "snippet": {"type": "string"},
+                    },
+                    "required": ["chunk_index", "snippet"],
+                },
+            },
+        },
+        "required": ["answer", "found_in_document", "citations"],
+    }
+
+    client = _get_client()
+    result = None
+    if client is not None:
+        result = _structured_call(client, "You are Vantae Homes AI Assistant answering about a property brochure.", user_text, schema)
+
+    if not result:
+        result = {
+            "answer": "The information isn't available in the document.",
+            "found_in_document": False,
+            "citations": [],
+        }
+
+    return Response({
+        "answer": result["answer"],
+        "found_in_document": result["found_in_document"],
+        "citations": [
+            {"chunk_index": c["chunk_index"], "snippet": c["snippet"]} for c in result.get("citations", [])
+        ],
+    })
+
+
+def ai_chat(request):
+    """POST /api/ai/chat/ – rich UI concierge."""
+    import json as _json
+    from uuid import UUID, uuid4
+    from django.db import transaction
+    from .models import ChatMessage
+    from .serializers import ChatMessageSerializer
+    from rest_framework.response import Response
+
+    session_id = request.data.get("session_id")
+    message = request.data.get("message")
+    property_slug = request.data.get("property_slug")
+
+    if not session_id:
+        session_id = str(uuid4())
+    elif isinstance(session_id, str):
+        try:
+            UUID(session_id)
+        except ValueError:
+            session_id = str(uuid4())
+
+    # persist user message
+    ChatMessage.objects.create(
+        session_id=UUID(session_id),
+        role="user",
+        content=message,
+        metadata={"ui_blocks": {}},
+    )
+
+    # define tools dicts (as required for Interactions API)
+    tools = [
+        {
+            "type": "function",
+            "name": "search_properties",
+            "description": "Search properties by objective criteria",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string"},
+                    "locality": {"type": "string"},
+                    "listing_type": {"type": "string"},
+                    "bhk": {"type": "string"},
+                    "max_price_inr": {"type": "number"},
+                    "semantic_query": {"type": "string"},
+                },
+                "required": [],
+            },
+        },
+        {
+            "type": "function",
+            "name": "get_property_details",
+            "description": "Get details of a property by slug",
+            "parameters": {
+                "type": "object",
+                "properties": {"slug": {"type": "string"}},
+                "required": ["slug"],
+            },
+        },
+        {
+            "type": "function",
+            "name": "compare_properties",
+            "description": "Compare up to three properties",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "property_ids": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "maxItems": 3,
+                        "minItems": 2,
+                    }
+                },
+                "required": ["property_ids"],
+            },
+        },
+        {
+            "type": "function",
+            "name": "check_visit_availability",
+            "description": "Check visit availability for a property and date",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "slug": {"type": "string"},
+                    "date": {"type": "string"},
+                    "unit_id": {"type": "integer"},
+                },
+                "required": ["slug", "date"],
+            },
+        },
+        {
+            "type": "function",
+            "name": "book_site_visit",
+            "description": "Book a site visit (race‑safe)",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "slug": {"type": "string"},
+                    "name": {"type": "string"},
+                    "phone": {"type": "string"},
+                    "date": {"type": "string"},
+                    "time_slot": {"type": "string"},
+                    "unit_id": {"type": ["integer", "null"]},
+                },
+                "required": ["slug", "name", "phone", "date", "time_slot"],
+            },
+        },
+        {
+            "type": "function",
+            "name": "save_lead",
+            "description": "Save a lead with explainable hot/warm/cold score",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "phone": {"type": "string"},
+                    "email": {"type": ["string", "null"]},
+                    "preferred_city": {"type": "string"},
+                    "budget_max_inr": {"type": ["integer", "null"]},
+                    "preferred_bhk": {"type": "string"},
+                    "intent": {"type": "string"},
+                    "timeline": {"type": "string"},
+                },
+                "required": ["name", "phone"],
+            },
+        },
+    ]
+
+    system_instruction = (
+        "You are Vantae Homes AI Assistant. Reply warmly in English or simple Hinglish. "
+        "Never invent prices, availability, legal guarantees. "
+        "Set needs_human_handover: true for legal/contract/loan‑guarantee/negotiation or explicit human‑agent requests."
+    )
+
+    from google import genai
+    from google.genai import types as gen_types
+
+    client = genai.Client()
+
+    response = client.interactions.create(
+        model="gemini-3.5-flash-lite",
+        system_instruction=system_instruction,
+        messages=[{"role": "user", "content": message}],
+        config=gen_types.GenerateContentConfig(
+            response_format={
+                "type": "text",
+                "mime_type": "application/json",
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "reply": {"type": "string"},
+                        "needs_human_handover": {"type": "boolean"},
+                    },
+                    "required": ["reply", "needs_human_handover"],
+                },
+            },
+        ),
+    )
+
+    try:
+        data = _json.loads(response.text or "{}")
+    except Exception:
+        data = {"reply": "I'm not sure how to help with that.", "needs_human_handover": False}
+
+    reply = data.get("reply", "I'm not sure how to help with that.")
+    needs_handover = data.get("needs_human_handover", False)
+
+    # persist assistant message
+    with transaction.atomic():
+        ChatMessage.objects.create(
+            session_id=UUID(session_id),
+            role="assistant",
+            content=reply,
+            metadata={"ui_blocks": {}},
+        )
+
+    return Response({
+        "session_id": session_id,
+        "reply": reply,
+        "ui_blocks": {"property_cards": [], "comparison": None, "suggested_slots": None},
+        "needs_human_handover": needs_handover,
+        "is_ai": True,
+    })
+
+
+def ai_chat_detail(request, session_id):
+    """GET /api/ai/chat/<uuid:session_id>/ – retrieve chat history."""
+    from .models import ChatMessage
+    from .serializers import ChatMessageSerializer
+
+    msgs = ChatMessage.objects.filter(session_id=session_id).order_by("created_at")
+    data = ChatMessageSerializer(msgs, many=True).data
+    return Response({"messages": data})
+
 # URL patterns are defined in listings/urls.py – keep the router and add
 # the standalone paths above.
 # ---------------------------------------------------------------------------
