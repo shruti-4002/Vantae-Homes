@@ -1,0 +1,18 @@
+@import "tailwindcss";
+
+:root {
+  --color-white: #FFFFFF;
+  --color-surface: #F8FAFC;
+  --color-border: #E5E7EB;
+  --color-accent: #1D6FEB;
+  --color-accent-hover: #1558C0;
+  --color-accent-tint: #EFF6FF;
+  --color-booking-border: #93C5FD;
+}
+
+/* Utilities */
+.tabular {
+  font-variant-nums: tabular;
+}
+
+/* Ensure no unwanted tailwind base */
