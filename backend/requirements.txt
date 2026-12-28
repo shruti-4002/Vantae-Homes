@@ -1,4 +1,7 @@
 Django==6.1.4
+google-genai>=2.3.0
+pydantic
+numpy
 djangorestframework
 djangorestframework-simplejwt
 django-cors-headers

@@ -14,9 +14,16 @@ from .views import (
     dashboard_overview,
     dashboard_leads,
     dashboard_visits,
+    dashboard_lead_detail,
+    dashboard_visit_detail,
     property_document_upload,
     dashboard_properties_create,
     health,
+    ai_search,
+    ai_compare,
+    doc_qa,
+    ai_chat,
+    ai_chat_detail,
 )
 
 router = DefaultRouter(trailing_slash=False)
@@ -42,11 +49,18 @@ urlpatterns = [
     # Dashboard endpoints (require IsAuthenticated)
     path("dashboard/overview/", dashboard_overview, name="dashboard_overview"),
     path("dashboard/leads/", dashboard_leads, name="dashboard_leads"),
+    path("dashboard/leads/<int:pk>/", dashboard_lead_detail, name="dashboard_lead_detail"),
     path("dashboard/visits/", dashboard_visits, name="dashboard_visits"),
+    path("dashboard/visits/<int:pk>/", dashboard_visit_detail, name="dashboard_visit_detail"),
     path(
         "dashboard/properties/<slug:slug>/documents/",
         property_document_upload,
         name="property_document_upload",
     ),
     path("dashboard/properties/", dashboard_properties_create, name="dashboard_properties_create"),
+    path("ai/search/", ai_search, name="ai_search"),
+    path("ai/compare/", ai_compare, name="ai_compare"),
+    path("properties/<slug:slug>/doc-qa/", doc_qa, name="property_doc_qa"),
+    path("ai/chat/", ai_chat, name="ai_chat"),
+    path("ai/chat/<uuid:session_id>/", ai_chat_detail, name="ai_chat_detail"),
 ]
